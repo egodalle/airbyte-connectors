@@ -1,0 +1,165 @@
+diff --git a/airbyte-cdk/bulk/toolkits/legacy-task-load-object-storage/src/main/kotlin/io/airbyte/cdk/load/file/object_storage/ObjectStoragePathFactory.kt b/airbyte-cdk/bulk/toolkits/legacy-task-load-object-storage/src/main/kotlin/io/airbyte/cdk/load/file/object_storage/ObjectStoragePathFactory.kt
+index 2b97a62e310..e0b98a3e154 100644
+--- a/airbyte-cdk/bulk/toolkits/legacy-task-load-object-storage/src/main/kotlin/io/airbyte/cdk/load/file/object_storage/ObjectStoragePathFactory.kt
++++ b/airbyte-cdk/bulk/toolkits/legacy-task-load-object-storage/src/main/kotlin/io/airbyte/cdk/load/file/object_storage/ObjectStoragePathFactory.kt
+@@ -313,7 +313,17 @@ class ObjectStoragePathFactory(
+     ): String {
+         val pattern = resolveRetainingTerminalSlash(finalPrefix, pathPatternResolved)
+         val context = VariableContext(stream)
+-        return variables.fold(pattern) { acc, variable -> variable.maybeApply(acc, context) }
++        val resolved = variables.fold(pattern) { acc, variable -> variable.maybeApply(acc, context) }
++        // Clean up path segments left empty by null/blank variables (e.g. null namespace).
++        // Collapse consecutive slashes and remove any leading slash to avoid
++        // creating empty virtual directories in object storage (shown as "<no name>" in Azure).
++        val cleaned = resolved.replace(Regex("/+"), "/").removePrefix("/")
++        // #region agent log
++        System.err.println("[DEBUG-AGENT] ObjectStoragePathFactory.getFormattedPath: " +
++            "namespace=${stream.mappedDescriptor.namespace}, name=${stream.mappedDescriptor.name}, " +
++            "pattern=$pattern, resolvedBeforeClean=$resolved, resolvedAfterClean=$cleaned")
++        // #endregion
++        return cleaned
+     }
+ 
+     private fun getFormattedFileName(context: VariableContext): String {
+diff --git a/airbyte-cdk/bulk/toolkits/legacy-task-loader/src/main/kotlin/io/airbyte/cdk/load/command/DestinationCatalog.kt b/airbyte-cdk/bulk/toolkits/legacy-task-loader/src/main/kotlin/io/airbyte/cdk/load/command/DestinationCatalog.kt
+index 863453a767a..ae1d3c22dd4 100644
+--- a/airbyte-cdk/bulk/toolkits/legacy-task-loader/src/main/kotlin/io/airbyte/cdk/load/command/DestinationCatalog.kt
++++ b/airbyte-cdk/bulk/toolkits/legacy-task-loader/src/main/kotlin/io/airbyte/cdk/load/command/DestinationCatalog.kt
+@@ -129,6 +129,11 @@ class DefaultDestinationCatalogFactory {
+                 )
+             )
+         } else {
++            // #region agent log
++            System.err.println("[DEBUG-AGENT] DefaultDestinationCatalogFactory: operation=$operation, " +
++                "catalog.streams.size=${catalog.streams.size}, " +
++                "raw streams: ${catalog.streams.map { "ns=${it.stream?.namespace},name=${it.stream?.name},genId=${it.generationId},minGenId=${it.minimumGenerationId},syncId=${it.syncId}" }}")
++            // #endregion
+             return DestinationCatalog(streams = catalog.streams.map { streamFactory.make(it) })
+         }
+     }
+diff --git a/airbyte-cdk/bulk/toolkits/legacy-task-loader/src/main/kotlin/io/airbyte/cdk/load/command/DestinationStream.kt b/airbyte-cdk/bulk/toolkits/legacy-task-loader/src/main/kotlin/io/airbyte/cdk/load/command/DestinationStream.kt
+index d6b9b7ef6f2..1b3265a1cd6 100644
+--- a/airbyte-cdk/bulk/toolkits/legacy-task-loader/src/main/kotlin/io/airbyte/cdk/load/command/DestinationStream.kt
++++ b/airbyte-cdk/bulk/toolkits/legacy-task-loader/src/main/kotlin/io/airbyte/cdk/load/command/DestinationStream.kt
+@@ -187,6 +187,17 @@ class DestinationStreamFactory(
+     private val namespaceMapper: NamespaceMapper
+ ) {
+     fun make(stream: ConfiguredAirbyteStream): DestinationStream {
++        // #region agent log
++        System.err.println("[DEBUG-AGENT] DestinationStreamFactory.make() called for stream: " +
++            "namespace=${stream.stream?.namespace}, name=${stream.stream?.name}, " +
++            "destinationSyncMode=${stream.destinationSyncMode}, " +
++            "generationId=${stream.generationId} (isNull=${stream.generationId == null}), " +
++            "minimumGenerationId=${stream.minimumGenerationId} (isNull=${stream.minimumGenerationId == null}), " +
++            "syncId=${stream.syncId} (isNull=${stream.syncId == null}), " +
++            "stream.stream=${stream.stream != null}, " +
++            "jsonSchema=${stream.stream?.jsonSchema != null}, " +
++            "includeFiles=${stream.includeFiles}")
++        // #endregion
+         return DestinationStream(
+             unmappedNamespace = stream.stream.namespace,
+             unmappedName = stream.stream.name,
+@@ -201,9 +212,9 @@ class DestinationStreamFactory(
+                     DestinationSyncMode.UPDATE -> Update
+                     DestinationSyncMode.SOFT_DELETE -> SoftDelete
+                 },
+-            generationId = stream.generationId,
+-            minimumGenerationId = stream.minimumGenerationId,
+-            syncId = stream.syncId,
++            generationId = stream.generationId ?: 0,
++            minimumGenerationId = stream.minimumGenerationId ?: 0,
++            syncId = stream.syncId ?: 0,
+             schema = jsonSchemaToAirbyteType.convert(stream.stream.jsonSchema),
+             isFileBased = stream.stream.isFileBased ?: false,
+             includeFiles = stream.includeFiles ?: false,
+diff --git a/airbyte-cdk/bulk/toolkits/legacy-task-loader/src/main/kotlin/io/airbyte/cdk/load/message/DestinationMessageFactory.kt b/airbyte-cdk/bulk/toolkits/legacy-task-loader/src/main/kotlin/io/airbyte/cdk/load/message/DestinationMessageFactory.kt
+index 6d74d194d98..81eddf65c66 100644
+--- a/airbyte-cdk/bulk/toolkits/legacy-task-loader/src/main/kotlin/io/airbyte/cdk/load/message/DestinationMessageFactory.kt
++++ b/airbyte-cdk/bulk/toolkits/legacy-task-loader/src/main/kotlin/io/airbyte/cdk/load/message/DestinationMessageFactory.kt
+@@ -106,6 +106,12 @@ class DestinationMessageFactory(
+                 }
+             }
+             AirbyteMessage.Type.TRACE -> {
++                // #region agent log
++                System.err.println("[DEBUG-AGENT] DestinationMessageFactory TRACE received: " +
++                    "traceType=${message.trace?.type}, " +
++                    "streamStatus=${message.trace?.streamStatus?.status}, " +
++                    "streamDescriptor=${message.trace?.streamStatus?.streamDescriptor?.namespace}/${message.trace?.streamStatus?.streamDescriptor?.name}")
++                // #endregion
+                 val status = message.trace.streamStatus
+                 if (
+                     message.trace.type == null ||
+diff --git a/airbyte-cdk/bulk/toolkits/legacy-task-loader/src/main/kotlin/io/airbyte/cdk/load/state/PipelineEventBookkeepingRouter.kt b/airbyte-cdk/bulk/toolkits/legacy-task-loader/src/main/kotlin/io/airbyte/cdk/load/state/PipelineEventBookkeepingRouter.kt
+index 28cb6b57fae..1a1b9935a5b 100644
+--- a/airbyte-cdk/bulk/toolkits/legacy-task-loader/src/main/kotlin/io/airbyte/cdk/load/state/PipelineEventBookkeepingRouter.kt
++++ b/airbyte-cdk/bulk/toolkits/legacy-task-loader/src/main/kotlin/io/airbyte/cdk/load/state/PipelineEventBookkeepingRouter.kt
+@@ -273,6 +273,32 @@ class PipelineEventBookkeepingRouter(
+     private fun getCounts(checkpointKey: CheckpointKey, manager: StreamManager): Long =
+         manager.readCountForCheckpoint(checkpointId = checkpointKey.checkpointId) ?: 0
+ 
++    /**
++     * Returns the list of stream descriptors that did not receive a STREAM_STATUS COMPLETE
++     * message. For STDIO mode, this also marks them as end-of-stream since EOF on stdin
++     * means all data for all streams has been received.
++     * Must be called BEFORE close() so the caller can broadcast PipelineEndOfStream events
++     * to the pipeline queue while it is still open.
++     */
++    fun synthesizeMissingCompletions(): List<DestinationStream.Descriptor> {
++        if (markEndOfStreamAtEndOfSync) return emptyList()
++        val missing = mutableListOf<DestinationStream.Descriptor>()
++        catalog.streams.forEach {
++            val manager = syncManager.getStreamManager(it.mappedDescriptor)
++            if (!sawEndOfStreamComplete.contains(it.mappedDescriptor) && !manager.endOfStreamRead()) {
++                // #region agent log
++                System.err.println("[DEBUG-AGENT] synthesizeMissingCompletions: " +
++                    "stream=${it.mappedDescriptor} did not receive STREAM_STATUS COMPLETE; synthesizing on EOF")
++                // #endregion
++                log.warn { "Stream ${it.mappedDescriptor} did not receive STREAM_STATUS COMPLETE; synthesizing on EOF" }
++                sawEndOfStreamComplete.add(it.mappedDescriptor)
++                manager.markEndOfStream(true)
++                missing.add(it.mappedDescriptor)
++            }
++        }
++        return missing
++    }
++
+     override suspend fun close() {
+         log.info { "Maybe closing bookkeeping router ${clientCount.get()}" }
+         if (clientCount.decrementAndGet() == 0) {
+@@ -293,6 +319,13 @@ class PipelineEventBookkeepingRouter(
+                     )
+                 }
+             }
++            // #region agent log
++            System.err.println("[DEBUG-AGENT] PipelineEventBookkeepingRouter.close(): " +
++                "markEndOfStreamAtEndOfSync=$markEndOfStreamAtEndOfSync, " +
++                "sawEndOfStreamComplete=$sawEndOfStreamComplete, " +
++                "catalog.streams=${catalog.streams.map { "${it.mappedDescriptor}" }}, " +
++                "streamsEndOfStreamRead=${catalog.streams.map { "${it.mappedDescriptor}=${syncManager.getStreamManager(it.mappedDescriptor).endOfStreamRead()}" }}")
++            // #endregion
+             log.info { "Closing internal control channels" }
+             fileTransferQueue.close()
+             checkpointQueue.close()
+diff --git a/airbyte-cdk/bulk/toolkits/legacy-task-loader/src/main/kotlin/io/airbyte/cdk/load/task/internal/InputConsumerTask.kt b/airbyte-cdk/bulk/toolkits/legacy-task-loader/src/main/kotlin/io/airbyte/cdk/load/task/internal/InputConsumerTask.kt
+index b06819ca432..ba99b7a47e8 100644
+--- a/airbyte-cdk/bulk/toolkits/legacy-task-loader/src/main/kotlin/io/airbyte/cdk/load/task/internal/InputConsumerTask.kt
++++ b/airbyte-cdk/bulk/toolkits/legacy-task-loader/src/main/kotlin/io/airbyte/cdk/load/task/internal/InputConsumerTask.kt
+@@ -93,6 +93,18 @@ class InputConsumerTask(
+                         }
+                     }
+                 }
++                // After all input consumed (EOF), synthesize PipelineEndOfStream
++                // for streams that didn't receive STREAM_STATUS COMPLETE.
++                // This handles older sources (protocol < v2) that don't emit
++                // stream status messages. Must happen before close() and while
++                // the pipeline queue is still open.
++                for (descriptor in pipelineEventBookkeepingRouter.synthesizeMissingCompletions()) {
++                    // #region agent log
++                    System.err.println("[DEBUG-AGENT] InputConsumerTask: broadcasting synthesized PipelineEndOfStream for $descriptor")
++                    // #endregion
++                    log.info { "Broadcasting synthesized PipelineEndOfStream for $descriptor" }
++                    pipelineInputQueue.broadcast(PipelineEndOfStream(descriptor))
++                }
+             }
+         }
+     }
